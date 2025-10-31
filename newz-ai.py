@@ -13,6 +13,16 @@ from collections import defaultdict
 from difflib import SequenceMatcher
 from dotenv import load_dotenv
 import os
+import numpy as np
+
+# AI/ML imports
+try:
+    import google.generativeai as genai
+    GENAI_AVAILABLE = True
+except ImportError:
+    GENAI_AVAILABLE = False
+    print("⚠️  google-generativeai not installed. AI deduplication will be disabled.")
+    print("   Install with: pip install google-generativeai")
 
 # Load environment variables
 load_dotenv()
@@ -23,6 +33,7 @@ CONFIG = {
     'sender_password': os.getenv('SENDER_PASSWORD'),
     'recipient_emails': os.getenv('RECIPIENT_EMAILS', '').split(','),
     'newsapi_key': os.getenv('NEWSAPI_KEY'),
+    'gemini_api_key': os.getenv('GEMINI_API_KEY'),  # AI deduplication
     
     # Comprehensive search queries covering all college/education domains
     'search_queries': [
@@ -192,6 +203,164 @@ ARTICLE_CATEGORIES = {
 }
 
 
+class AIDeduplicator:
+    """AI-powered deduplication using Google Gemini embeddings"""
+
+    def __init__(self, api_key=None):
+        self.api_key = api_key
+        self.enabled = False
+
+        if GENAI_AVAILABLE and api_key and api_key != 'your_gemini_api_key':
+            try:
+                genai.configure(api_key=api_key)
+                self.model = genai.GenerativeModel('gemini-2.5-flash')
+                self.enabled = True
+                print("✓ AI Deduplication enabled (Google Gemini 2.5 Flash)")
+            except Exception as e:
+                print(f"⚠️  Failed to initialize Gemini: {e}")
+                print("   Falling back to rule-based deduplication")
+                self.enabled = False
+        else:
+            if not GENAI_AVAILABLE:
+                print("⚠️  AI Deduplication disabled: google-generativeai not installed")
+            elif not api_key or api_key == 'your_gemini_api_key':
+                print("⚠️  AI Deduplication disabled: No valid GEMINI_API_KEY in .env")
+            print("   Using rule-based deduplication only")
+
+    def get_article_text(self, article):
+        """Get combined text for embedding"""
+        title = article.get('title', '')
+        description = article.get('description', '')
+        return f"{title} {description}".strip()
+
+    def deduplicate_batch(self, articles):
+        """
+        Optimized batch deduplication using a single Gemini API call.
+        Uses a data engineer persona to identify and remove duplicates efficiently.
+        """
+        if not self.enabled or not articles:
+            return articles
+
+        try:
+            # Prepare articles list for the prompt
+            articles_text = ""
+            for idx, article in enumerate(articles, 1):
+                title = article.get('title', 'N/A')
+                description = article.get('description', 'N/A')
+                articles_text += f"\n[{idx}] Title: {title}\n    Description: {description}\n"
+
+            # Create optimized prompt with data engineer persona
+            prompt = f"""You are an expert data engineer specializing in news deduplication. Your job is to identify and remove duplicate news articles efficiently.
+
+I have {len(articles)} news articles below. Many of them might be reporting the SAME story/event with different wording, from different sources, or with slightly different details.
+
+Your task:
+1. Identify which articles are about the SAME news story/event (duplicates)
+2. When duplicates are found, keep only ONE article (preferably the most informative one)
+3. Return the list of article numbers to KEEP (not duplicates)
+
+Consider articles as duplicates if they:
+- Report the same event/news (even with different wording)
+- Cover the same exam result, admission notification, or deadline
+- Discuss the same policy change or announcement
+- Are about the same ranking, placement, or fee structure
+
+Articles:
+{articles_text}
+
+Instructions:
+- Respond with ONLY the comma-separated list of article numbers to KEEP
+- Example response format: 1,3,5,7,9,12,15
+- Do NOT include explanations, just the numbers
+- If all articles are unique, return all numbers: 1,2,3,4,...
+
+Article numbers to KEEP:"""
+
+            # Make single API call
+            response = self.model.generate_content(prompt)
+            result_text = response.text.strip()
+
+            # Parse the response to get indices to keep
+            try:
+                indices_to_keep = [int(x.strip()) for x in result_text.split(',')]
+
+                # Validate indices
+                valid_indices = [i for i in indices_to_keep if 1 <= i <= len(articles)]
+
+                if not valid_indices:
+                    print("   ⚠️ AI returned invalid indices, keeping all articles")
+                    return articles
+
+                # Return only the articles at the specified indices
+                unique_articles = [articles[i-1] for i in valid_indices]
+                duplicates_removed = len(articles) - len(unique_articles)
+
+                print(f"   ✓ AI batch deduplication: {duplicates_removed} duplicates removed")
+                print(f"   ✓ Kept {len(unique_articles)} unique articles")
+
+                return unique_articles
+
+            except ValueError as e:
+                print(f"   ⚠️ Failed to parse AI response: {result_text[:100]}")
+                print(f"   ⚠️ Error: {e}")
+                print("   ⚠️ Keeping all articles")
+                return articles
+
+        except Exception as e:
+            print(f"   ⚠️ AI batch deduplication failed: {e}")
+            return articles
+
+    def remove_duplicates_ai(self, articles, rule_based_deduplicator):
+        """
+        Optimized AI-powered deduplication using batch processing.
+        Makes a SINGLE API call instead of N^2 calls for better efficiency.
+        """
+        if not self.enabled:
+            print("   AI deduplication not available, using rule-based only")
+            return rule_based_deduplicator(articles)
+
+        print(f"\n🤖 AI-Powered Batch Deduplication using Google Gemini...")
+        print(f"   Processing {len(articles)} articles with OPTIMIZED single-prompt approach...")
+
+        # First pass: Rule-based deduplication (faster, removes obvious duplicates)
+        print("   Step 1: Rule-based deduplication (quick pass)...")
+        unique_articles = rule_based_deduplicator(articles)
+        initial_count = len(articles)
+        after_rules = len(unique_articles)
+        print(f"   ✓ After rule-based: {after_rules} articles ({initial_count - after_rules} obvious duplicates removed)")
+
+        # Second pass: AI batch deduplication (single API call)
+        print(f"   Step 2: AI batch semantic deduplication (1 API call for all {after_rules} articles)...")
+
+        # Split into batches if too many articles (to avoid token limits)
+        batch_size = 50  # Process up to 50 articles per API call
+        final_unique = []
+
+        for i in range(0, len(unique_articles), batch_size):
+            batch = unique_articles[i:i+batch_size]
+            batch_num = (i // batch_size) + 1
+            total_batches = (len(unique_articles) + batch_size - 1) // batch_size
+
+            if total_batches > 1:
+                print(f"   Processing batch {batch_num}/{total_batches} ({len(batch)} articles)...")
+
+            # Use optimized batch deduplication
+            batch_unique = self.deduplicate_batch(batch)
+            final_unique.extend(batch_unique)
+
+        duplicates_removed = after_rules - len(final_unique)
+        total_removed = initial_count - len(final_unique)
+
+        print(f"\n✓ AI batch deduplication complete!")
+        print(f"   • Rule-based removed: {initial_count - after_rules} duplicates")
+        print(f"   • AI removed: {duplicates_removed} semantic duplicates")
+        print(f"   • Total removed: {total_removed} duplicates")
+        print(f"   • Final unique articles: {len(final_unique)}")
+        print(f"   • API calls made: {total_batches} (vs {after_rules * (after_rules-1) // 2} with old approach)\n")
+
+        return final_unique
+
+
 class NewsAnalyzer:
     """Analyzes and categorizes news"""
     
@@ -244,13 +413,15 @@ class NewsAnalyzer:
 
 class NewsGatherer:
     """Fetches latest hot and trending news from multiple sources"""
-    
-    def __init__(self, search_queries, newsapi_key=None):
+
+    def __init__(self, search_queries, newsapi_key=None, gemini_api_key=None):
         self.search_queries = search_queries
         self.newsapi_key = newsapi_key
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
+        # Initialize AI deduplicator
+        self.ai_deduplicator = AIDeduplicator(gemini_api_key)
     
     def fetch_from_newsapi(self, query):
         """Fetch trending news using NewsAPI"""
@@ -442,17 +613,17 @@ class NewsGatherer:
         
         return False
     
-    def remove_duplicates(self, articles):
-        """Remove duplicate articles using enhanced detection"""
+    def remove_duplicates_rule_based(self, articles):
+        """Rule-based duplicate detection (fallback method)"""
         unique_articles = []
-        
+
         print(f"\n🔍 Removing duplicates from {len(articles)} articles...")
-        
+
         for article in articles:
             # Skip articles with empty titles
             if not article.get('title', '').strip():
                 continue
-            
+
             # Check against all already-added unique articles
             is_duplicate = False
             for existing in unique_articles:
@@ -460,14 +631,22 @@ class NewsGatherer:
                     is_duplicate = True
                     print(f"   ✗ Duplicate found: '{article.get('title', '')[:60]}...'")
                     break
-            
+
             if not is_duplicate:
                 unique_articles.append(article)
-        
+
         print(f"✓ Removed {len(articles) - len(unique_articles)} duplicates")
         print(f"✓ {len(unique_articles)} unique articles remaining\n")
-        
+
         return unique_articles
+
+    def remove_duplicates(self, articles):
+        """Remove duplicate articles using AI + rule-based detection"""
+        # Use AI deduplication if available, otherwise fall back to rule-based
+        return self.ai_deduplicator.remove_duplicates_ai(
+            articles,
+            self.remove_duplicates_rule_based
+        )
     
     def score_article_popularity(self, article):
         """Score article based on popularity indicators"""
@@ -548,68 +727,68 @@ class NewsGatherer:
         # Sort by popularity
         unique_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
 
-        # Ensure minimum articles per category
+        # Separate articles into top 5 and extended lists per category
         category_articles = defaultdict(list)
 
         # Group articles by category
         for article in unique_articles:
             category_articles[article['category']].append(article)
 
-        # Select articles ensuring minimum per category
-        selected_articles = []
-        min_per_category = 5
-        max_total = 50  # Increased from 30 to accommodate minimums
+        # Create two separate lists: top articles and extended articles
+        top_articles = []  # Top 5 per category for main section
+        extended_articles = []  # Articles 6+ per category for clipped section
+        top_per_category = 5
+        extended_per_category = 15  # Articles 6-20 per category
 
-        print(f"📋 Ensuring minimum {min_per_category} articles per category...\n")
+        print(f"📋 Separating articles: Top {top_per_category} per category + Extended articles...\n")
 
-        # First pass: Add minimum articles for each main category
+        # Process each category
         for category_name in ARTICLE_CATEGORIES.keys():
             if category_name in category_articles:
                 articles_in_cat = category_articles[category_name]
                 # Sort by score within category
                 articles_in_cat.sort(key=lambda x: x['popularity_score'], reverse=True)
-                # Take up to minimum required
-                to_add = articles_in_cat[:min_per_category]
-                selected_articles.extend(to_add)
-                print(f"   ✓ {category_name}: Added {len(to_add)} articles (min: {min_per_category})")
 
-                # Mark these as selected so we don't add them again
-                for article in to_add:
-                    article['_selected'] = True
+                # Top 5 for main section
+                top_5 = articles_in_cat[:top_per_category]
+                top_articles.extend(top_5)
 
-        # Second pass: Fill remaining slots with highest scoring articles
-        remaining_slots = max_total - len(selected_articles)
-        print(f"\n📈 Filling {remaining_slots} remaining slots with top articles...\n")
+                # Articles 6+ for extended section
+                extended = articles_in_cat[top_per_category:top_per_category + extended_per_category]
+                extended_articles.extend(extended)
 
-        for article in unique_articles:
-            if remaining_slots <= 0:
-                break
-            if not article.get('_selected', False):
-                selected_articles.append(article)
-                article['_selected'] = True
-                remaining_slots -= 1
+                print(f"   ✓ {category_name}: {len(top_5)} top + {len(extended)} extended articles")
 
-        # Clean up temporary flag
-        for article in selected_articles:
-            article.pop('_selected', None)
-
-        # Final sort by popularity for better presentation
-        selected_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
+        # Sort both lists by popularity for better presentation
+        top_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
+        extended_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
 
         # Print final statistics
-        final_category_counts = defaultdict(int)
-        for article in selected_articles:
-            final_category_counts[article['category']] += 1
+        top_category_counts = defaultdict(int)
+        extended_category_counts = defaultdict(int)
+
+        for article in top_articles:
+            top_category_counts[article['category']] += 1
+
+        for article in extended_articles:
+            extended_category_counts[article['category']] += 1
 
         print(f"\n📊 Final Article Distribution:")
+        print(f"\n📌 TOP ARTICLES (Main Section):")
         for category_name in ARTICLE_CATEGORIES.keys():
-            count = final_category_counts.get(category_name, 0)
+            count = top_category_counts.get(category_name, 0)
             print(f"   {category_name}: {count} articles")
-        if final_category_counts.get('Miscellaneous', 0) > 0:
-            print(f"   Miscellaneous: {final_category_counts['Miscellaneous']} articles")
 
-        print(f"\n✓ Selected {len(selected_articles)} HOT & TRENDING articles\n")
-        return selected_articles
+        print(f"\n📌 EXTENDED ARTICLES (Clipped Section):")
+        for category_name in ARTICLE_CATEGORIES.keys():
+            count = extended_category_counts.get(category_name, 0)
+            print(f"   {category_name}: {count} articles")
+
+        total_articles = len(top_articles) + len(extended_articles)
+        print(f"\n✓ Total: {len(top_articles)} top + {len(extended_articles)} extended = {total_articles} articles\n")
+
+        # Return both lists as a dictionary
+        return {'top': top_articles, 'extended': extended_articles}
 
 
 class EmailSender:
@@ -680,24 +859,30 @@ class EmailSender:
             
             if len(title) > 120:
                 title = title[:117] + '...'
-            
+
+            # Get source information
+            source = article.get('source', 'Unknown Source')
+            if len(source) > 30:
+                source = source[:27] + '...'
+
             date_info = ""
             if important_dates:
                 date_info = f'<div style="margin: 4px 0 0 0; color: #e74c3c; font-size: 10px; font-weight: 600;">📅 {", ".join(important_dates[:2])}</div>'
-            
+
             html += f"""
             <div style="padding: 12px 14px; background-color: #ffffff; border-bottom: 1px solid #e0e0e0; border-left: 3px solid {border_color}; display: flex; align-items: flex-start; gap: 10px;">
                 <span style="display: inline-flex; align-items: center; justify-content: center; background-color: {badge_bg}; color: {badge_color}; width: 24px; height: 24px; min-width: 24px; border-radius: 2px; font-weight: 700; font-size: 11px; flex-shrink: 0;">{idx}</span>
-                
+
                 <div style="flex: 1; min-width: 0;">
                     <div style="display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 4px;">
                         <span style="background-color: {badge_bg}; color: {badge_color}; padding: 1px 6px; border-radius: 2px; font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap;">{importance}</span>
+                        <span style="background-color: #e3f2fd; color: #1565c0; padding: 1px 6px; border-radius: 2px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.2px; white-space: nowrap;">📰 {source}</span>
                         <span style="background-color: #f5f5f5; color: #616161; padding: 1px 6px; border-radius: 2px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.2px;">{query[:25]}</span>
                     </div>
-                    
+
                     <h3 style="margin: 4px 0; color: #212121; font-size: 13px; line-height: 1.4; font-weight: 600;">{title}</h3>
                     {date_info}
-                    
+
                     <a href="{link}" target="_blank" style="display: inline-block; margin-top: 6px; padding: 4px 10px; background-color: {colors['border']}; color: white; text-decoration: none; border-radius: 2px; font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px;">
                         Read →
                     </a>
@@ -708,16 +893,21 @@ class EmailSender:
         html += """</div>"""
         return html
     
-    def create_email_body(self, articles, search_queries):
+    def create_email_body(self, articles_data, search_queries):
         """Create HTML email body with categorized news and statistics"""
         current_time = datetime.now()
-        
+
+        # Extract top and extended articles
+        top_articles = articles_data.get('top', [])
+        extended_articles = articles_data.get('extended', [])
+
         # Organize by category
-        categories = self.organize_by_category(articles)
-        
-        # Count by category
-        counts = {cat: len(categories.get(cat, [])) for cat in ARTICLE_CATEGORIES.keys()}
-        counts['Miscellaneous'] = len(categories.get('Miscellaneous', []))
+        top_categories = self.organize_by_category(top_articles)
+        extended_categories = self.organize_by_category(extended_articles)
+
+        # Count by category (only top articles for stats display)
+        counts = {cat: len(top_categories.get(cat, [])) for cat in ARTICLE_CATEGORIES.keys()}
+        counts['Miscellaneous'] = len(top_categories.get('Miscellaneous', []))
         
         html = f"""
         <html>
@@ -758,20 +948,62 @@ class EmailSender:
                         </div>
                     </div>
                     
-                    <!-- Content -->
+                    <!-- Content - TOP 5 ARTICLES PER CATEGORY -->
                     <div style="padding: 20px;">
+                        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; text-align: center;">
+                            <h2 style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.5px;">⭐ TOP 5 ARTICLES PER CATEGORY</h2>
+                            <p style="margin: 4px 0 0 0; font-size: 11px; opacity: 0.9;">Most important and trending news</p>
+                        </div>
         """
-        
+
         # Category order
         category_order = list(ARTICLE_CATEGORIES.keys()) + ['Miscellaneous']
-        
+
+        # Render TOP articles
         for cat in category_order:
-            if cat in categories and categories[cat]:
-                html += self.create_category_section(cat, categories[cat])
-        
+            if cat in top_categories and top_categories[cat]:
+                html += self.create_category_section(cat, top_categories[cat])
+
         html += """
                     </div>
-                    
+        """
+
+        # Add extended articles section if available
+        if extended_articles:
+            # Add padding content to ensure 102KB threshold for Gmail clipping
+            # Each repetition adds ~2KB, repeat 15 times to add ~30KB padding
+            padding_content = """
+                    <!-- Padding for Gmail clipping -->
+                    <div style="height: 1px; overflow: hidden; opacity: 0;">
+            """
+            # Add invisible padding text (repeated Lorem ipsum to increase size)
+            lorem = "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. " * 200
+            padding_content += f"<p>{lorem}</p>" * 15
+            padding_content += """
+                    </div>
+            """
+            html += padding_content
+
+            # Extended articles section
+            html += """
+                    <!-- Extended Articles Section (Appears in "View Entire Message") -->
+                    <div style="padding: 20px; border-top: 3px solid #e0e0e0;">
+                        <div style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); color: white; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; text-align: center;">
+                            <h2 style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.5px;">📰 MORE ESSENTIAL NEWS</h2>
+                            <p style="margin: 4px 0 0 0; font-size: 11px; opacity: 0.9;">Additional important articles by category</p>
+                        </div>
+            """
+
+            # Render EXTENDED articles
+            for cat in category_order:
+                if cat in extended_categories and extended_categories[cat]:
+                    html += self.create_category_section(cat, extended_categories[cat])
+
+            html += """
+                    </div>
+            """
+
+        html += """
                     <!-- Footer -->
                     <div style="background-color: #fafafa; padding: 15px 20px; text-align: center; border-top: 1px solid #e0e0e0;">
                         <p style="font-size: 10px; color: #757575; margin: 0;">
@@ -784,25 +1016,25 @@ class EmailSender:
         """
         return html
     
-    def send_email(self, recipient_emails, articles, search_queries):
+    def send_email(self, recipient_emails, articles_data, search_queries):
         """Send email to recipients"""
         try:
             server = smtplib.SMTP(self.smtp_server, self.smtp_port)
             server.starttls()
             server.login(self.sender_email, self.sender_password)
-            
+
             for recipient in recipient_emails:
                 msg = MIMEMultipart('alternative')
                 msg['Subject'] = f'📰 Daily News - {datetime.now().strftime("%b %d, %Y")}'
                 msg['From'] = self.sender_email
                 msg['To'] = recipient
-                
-                html = self.create_email_body(articles, search_queries)
+
+                html = self.create_email_body(articles_data, search_queries)
                 msg.attach(MIMEText(html, 'html'))
-                
+
                 server.send_message(msg)
                 print(f"✓ Email sent to {recipient}")
-            
+
             server.quit()
             print("✓ All emails sent successfully!")
             return True
@@ -817,12 +1049,13 @@ class EmailSender:
 
 class NewsScheduler:
     """Manages scheduled tasks"""
-    
+
     def __init__(self, config):
         self.config = config
         self.gatherer = NewsGatherer(
             config['search_queries'],
-            config.get('newsapi_key')
+            config.get('newsapi_key'),
+            config.get('gemini_api_key')  # AI deduplication
         )
         self.sender = EmailSender(
             config['sender_email'],
@@ -836,13 +1069,13 @@ class NewsScheduler:
         print(f"\n{'='*70}")
         print(f"📬 Hot News Delivery: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         print(f"{'='*70}")
-        
-        articles = self.gatherer.get_news()
-        
-        if articles:
+
+        articles_data = self.gatherer.get_news()
+
+        if articles_data and (articles_data.get('top') or articles_data.get('extended')):
             self.sender.send_email(
                 self.config['recipient_emails'],
-                articles,
+                articles_data,
                 self.config['search_queries']
             )
         else:

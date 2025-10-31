@@ -6,13 +6,22 @@ from email.mime.multipart import MIMEMultipart
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
-import json
 from urllib.parse import unquote
 import re
 from collections import defaultdict
 from difflib import SequenceMatcher
 from dotenv import load_dotenv
 import os
+
+# AI/ML imports - Local sentence transformers (FREE & FAST!)
+try:
+    from sentence_transformers import SentenceTransformer
+    from sklearn.metrics.pairwise import cosine_similarity
+    SENTENCE_TRANSFORMERS_AVAILABLE = True
+except ImportError:
+    SENTENCE_TRANSFORMERS_AVAILABLE = False
+    print("⚠️  sentence-transformers not installed. Install for faster AI deduplication:")
+    print("   pip install sentence-transformers")
 
 # Load environment variables
 load_dotenv()
@@ -23,43 +32,44 @@ CONFIG = {
     'sender_password': os.getenv('SENDER_PASSWORD'),
     'recipient_emails': os.getenv('RECIPIENT_EMAILS', '').split(','),
     'newsapi_key': os.getenv('NEWSAPI_KEY'),
-    'huggingface_api_key': os.getenv('HUGGINGFACE_API_KEY'),  # Free API
-    
-    # Comprehensive search queries covering all college/education domains
+
+    # OPTIMIZED Search Queries - Reduced from 80+ to 20 high-impact queries
     'search_queries': [
-        # Major Exams
-        'IIT JEE results', 'NEET results', 'CUET examination', 'JEE Advanced', 'JEE Main',
-        'GATE exam', 'CAT exam', 'CLAT exam', 'UPSC examination',
-        
-        # Universities & Admissions
-        'Delhi University admissions', 'Mumbai University', 'Bangalore University',
-        'college admissions India', 'university admissions', 'entrance exam',
-        
-        # Rankings & Quality
-        'NIRF rankings', 'college rankings India', 'best engineering colleges',
-        'top medical colleges', 'university ranking',
-        
-        # Placements & Careers
-        'college placements', 'campus recruitment', 'engineering placements',
-        'highest package', 'placement statistics',
-        
-        # Fees & Scholarships
-        'college scholarships', 'admission scholarship', 'fee structure colleges',
-        'education loan', 'merit scholarship',
-        
-        # Counselling & Seats
-        'college counselling', 'seat allotment', 'admission counselling',
-        'merit list colleges', 'cutoff marks',
-        
-        # Programs & Courses
-        'college courses India', 'engineering college news', 'medical college registration',
-        'MBA admissions', 'law college',
-        
-        # Policy & Updates
-        'NEP education policy', 'UGC circular', 'education ministry',
-        'college notification', 'university update'
+        # Major Exam Results & Dates (High Priority)
+        'JEE Main results',
+        'NEET UG results',
+        'CUET exam',
+        'GATE exam',
+
+        # Admissions & Counselling
+        'college admissions India',
+        'JEE counselling',
+        'NEET counselling',
+
+        # Rankings & Placements
+        'NIRF rankings',
+        'IIT placements',
+        'engineering placements',
+
+        # Fees & Scholarships (Consolidated)
+        'college fee hike India',
+        'scholarship India',
+        'education loan',
+        'UGC scholarship',
+
+        # University News
+        'IIT news',
+        'Delhi University',
+
+        # Policy Updates
+        'NEP education policy',
+        'UGC notification',
+        'AICTE guidelines',
+
+        # General
+        'entrance exam India',
     ],
-    
+
     'smtp_server': 'smtp.gmail.com',
     'smtp_port': 587
 }
@@ -67,252 +77,273 @@ CONFIG = {
 # OPTIMIZED 5 Categories covering everything
 ARTICLE_CATEGORIES = {
     'Admissions & Exams': [
-        # Admissions
-        'admission', 'registration', 'register', 'apply', 'application', 'enroll',
-        'registration open', 'registration starts', 'last date', 'deadline',
-        # Exam Dates
-        'exam date', 'schedule', 'date announced', 'postponed', 'cancelled',
-        'canceled', 'rescheduled', 'exam postponed', 'exam schedule', 'test date',
-        # Counselling
-        'counselling', 'counseling', 'seat allotment', 'seat allocation',
-        'merit list', 'cutoff', 'cut off', 'choice filling'
+        'admission', 'registration', 'apply', 'application', 'enroll',
+        'exam date', 'schedule', 'postponed', 'cancelled', 'rescheduled',
+        'counselling', 'seat allotment', 'merit list', 'cutoff',
     ],
-    
+
     'Results & Declarations': [
-        'results', 'declared', 'announced', 'declaration', 'result out',
-        'results out', 'rank list', 'admit card', 'answer key', 'scorecard',
-        'marks', 'qualifying', 'qualified', 'toppers', 'topper'
+        'results', 'declared', 'announced', 'result out',
+        'admit card', 'answer key', 'scorecard', 'topper'
     ],
-    
+
     'Placements & Rankings': [
-        # Placements
-        'placement', 'placed', 'recruitment', 'recruiter', 'job', 'salary',
-        'offer', 'placement drive', 'campus placement', 'highest package',
-        'average package', 'placement record', 'hiring',
-        # Rankings
-        'ranking', 'ranked', 'best', 'top', 'nirf', 'review', 'rating',
-        'accreditation', 'recognition', 'approved'
+        'placement', 'recruitment', 'salary', 'package', 'hiring',
+        'ranking', 'ranked', 'nirf', 'accreditation',
     ],
-    
+
     'Fees & Scholarships': [
-        'fee', 'fees', 'scholarship', 'financial aid', 'cost', 'tuition',
-        'charges', 'waiver', 'grant', 'stipend', 'fellowship', 'loan',
-        'education loan', 'fee refund', 'fee structure', 'payment'
+        'fee', 'fees', 'tuition', 'cost', 'charges', 'fee hike',
+        'scholarship', 'fellowship', 'stipend', 'grant', 'financial aid',
+        'education loan', 'student loan',
     ],
-    
+
     'Policy & News': [
-        'policy', 'news', 'update', 'announcement', 'notification', 'circular',
-        'nep', 'ugc', 'aicte', 'mci', 'ministry', 'government', 'order',
-        'guidelines', 'regulations', 'amendment', 'new rule', 'change'
+        'policy', 'news', 'update', 'notification', 'circular',
+        'nep', 'ugc', 'aicte', 'ministry', 'guidelines',
     ]
 }
 
 
-class AIDeduplicator:
-    """Uses FREE HuggingFace API to intelligently detect duplicate articles"""
-    
-    def __init__(self, api_key):
-        self.api_key = api_key
+class FastAIDeduplicator:
+    """
+    Fast, FREE, LOCAL AI-powered deduplication using Sentence Transformers
+    - No API quota limits
+    - No internet required after initial download
+    - 10-100x faster than Gemini API
+    - Works offline
+    """
+
+    def __init__(self):
+        self.model = None
         self.enabled = False
-        self.api_url = "https://api-inference.huggingface.co/models/sentence-transformers/all-MiniLM-L6-v2"
-        
-        if api_key and api_key != 'your_huggingface_api_key':
+        self.cache = {}  # Cache embeddings for speed
+
+        if SENTENCE_TRANSFORMERS_AVAILABLE:
             try:
-                # Test the API
-                headers = {"Authorization": f"Bearer {api_key}"}
-                test_response = requests.post(
-                    self.api_url,
-                    headers=headers,
-                    json={"inputs": ["test"]},
-                    timeout=10
-                )
-                if test_response.status_code in [200, 503]:  # 503 means model loading
+                print("🚀 Initializing Fast AI Deduplication (Sentence Transformers)...")
+
+                # First try to load from cache (offline mode) - much faster and no network needed
+                try:
+                    print("   Attempting to load cached model (offline mode)...")
+                    self.model = SentenceTransformer('all-MiniLM-L6-v2', local_files_only=True)
                     self.enabled = True
-                    print("✓ HuggingFace AI-powered deduplication enabled (100% FREE)")
-                    print("  Using: sentence-transformers/all-MiniLM-L6-v2")
-                else:
-                    print(f"⚠ HuggingFace API test failed: {test_response.status_code}")
-                    print("  Falling back to traditional deduplication")
+                    print("✓ Fast AI Deduplication enabled (Using cached model)")
+                    print("  Model: all-MiniLM-L6-v2 (Lightweight & Fast)")
+                    return
+                except Exception as cache_error:
+                    print(f"   Cached model not found: {cache_error}")
+                    print("   Attempting to download model from HuggingFace...")
+
+                # If cache load fails, try downloading with timeout settings
+                try:
+                    import socket
+                    # Set a reasonable timeout for downloads
+                    socket.setdefaulttimeout(30)
+
+                    self.model = SentenceTransformer('all-MiniLM-L6-v2')
+                    self.enabled = True
+                    print("✓ Fast AI Deduplication enabled (Model downloaded successfully)")
+                    print("  Model: all-MiniLM-L6-v2 (Lightweight & Fast)")
+                    print("  Note: Model is now cached for future offline use")
+                except Exception as download_error:
+                    print(f"⚠️  Failed to download model: {download_error}")
+                    print("   This appears to be a network connectivity issue.")
+                    print("   Possible solutions:")
+                    print("   1. Check your internet connection")
+                    print("   2. Try again later (HuggingFace may be experiencing issues)")
+                    print("   3. Use a VPN if HuggingFace is blocked in your region")
+                    print("   4. Manually download the model and place it in the cache")
+                    print("   Falling back to rule-based deduplication for now...")
+                    self.enabled = False
+
             except Exception as e:
-                print(f"⚠ HuggingFace initialization failed: {e}")
-                print("  Falling back to traditional deduplication")
+                print(f"⚠️  Unexpected error initializing Sentence Transformers: {e}")
+                print("   Falling back to rule-based deduplication")
                 self.enabled = False
         else:
-            print("⚠ No HuggingFace API key provided - using traditional deduplication")
-    
-    def get_embeddings(self, texts):
-        """Get semantic embeddings from HuggingFace API"""
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                response = requests.post(
-                    self.api_url,
-                    headers=headers,
-                    json={"inputs": texts, "options": {"wait_for_model": True}},
-                    timeout=30
-                )
-                
-                if response.status_code == 200:
-                    return response.json()
-                elif response.status_code == 503:
-                    # Model is loading, wait and retry
-                    wait_time = 10 * (attempt + 1)
-                    print(f"   Model loading... waiting {wait_time}s (attempt {attempt + 1}/{max_retries})")
-                    time.sleep(wait_time)
-                else:
-                    print(f"   API error: {response.status_code}")
-                    return None
-                    
-            except Exception as e:
-                print(f"   Error getting embeddings: {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(5)
-                else:
-                    return None
-        
-        return None
-    
-    def cosine_similarity(self, vec1, vec2):
-        """Calculate cosine similarity between two vectors"""
-        import math
-        
-        dot_product = sum(a * b for a, b in zip(vec1, vec2))
-        magnitude1 = math.sqrt(sum(a * a for a in vec1))
-        magnitude2 = math.sqrt(sum(b * b for b in vec2))
-        
-        if magnitude1 == 0 or magnitude2 == 0:
+            print("⚠️  Fast AI Deduplication disabled: sentence-transformers not installed")
+            print("   Install with: pip install sentence-transformers")
+            print("   Using rule-based deduplication only")
+
+    def get_article_text(self, article):
+        """Get combined text for embedding"""
+        title = article.get('title', '')
+        description = article.get('description', '')
+        return f"{title} {description}".strip()
+
+    def get_embedding(self, text):
+        """Get embedding for text with caching"""
+        if not self.enabled or not text:
+            return None
+
+        # Check cache
+        if text in self.cache:
+            return self.cache[text]
+
+        # Compute embedding
+        embedding = self.model.encode(text, convert_to_tensor=False)
+        self.cache[text] = embedding
+        return embedding
+
+    def calculate_semantic_similarity(self, text1, text2):
+        """Calculate cosine similarity between two texts"""
+        if not self.enabled:
             return 0.0
-        
-        return dot_product / (magnitude1 * magnitude2)
-    
-    def check_duplicates_batch(self, articles_batch, similarity_threshold=0.85):
-        """
-        Use HuggingFace embeddings to check if articles are duplicates
-        Returns indices of articles that are duplicates
-        """
-        if not self.enabled or len(articles_batch) < 2:
-            return []
-        
+
         try:
-            # Prepare article texts for embedding
-            article_texts = []
-            for article in articles_batch:
-                title = article.get('title', 'N/A')
-                source = article.get('source', 'Unknown')
-                # Combine title and source for better context
-                article_texts.append(f"{title}")
-            
-            print(f"   Getting AI embeddings for {len(article_texts)} articles...")
-            
-            # Get embeddings from HuggingFace
-            embeddings = self.get_embeddings(article_texts)
-            
-            if not embeddings or not isinstance(embeddings, list):
-                print("   ⚠ Failed to get embeddings, using traditional method")
-                return []
-            
-            # Find duplicates by comparing embeddings
-            indices_to_remove = []
-            checked_pairs = set()
-            
-            for i in range(len(embeddings)):
-                if i in indices_to_remove:
-                    continue
-                    
-                for j in range(i + 1, len(embeddings)):
-                    if j in indices_to_remove:
-                        continue
-                    
-                    pair = (i, j)
-                    if pair in checked_pairs:
-                        continue
-                    checked_pairs.add(pair)
-                    
-                    # Calculate similarity
-                    similarity = self.cosine_similarity(embeddings[i], embeddings[j])
-                    
-                    if similarity >= similarity_threshold:
-                        print(f"   🔍 Duplicate found (similarity: {similarity:.2f}):")
-                        print(f"      - Article {i}: {article_texts[i][:60]}...")
-                        print(f"      - Article {j}: {article_texts[j][:60]}...")
-                        indices_to_remove.append(j)  # Keep first, remove second
-            
-            return indices_to_remove
-            
+            emb1 = self.get_embedding(text1)
+            emb2 = self.get_embedding(text2)
+
+            if emb1 is None or emb2 is None:
+                return 0.0
+
+            # Calculate cosine similarity
+            similarity = cosine_similarity(
+                emb1.reshape(1, -1),
+                emb2.reshape(1, -1)
+            )[0][0]
+
+            return float(similarity)
+
         except Exception as e:
-            print(f"   ⚠ AI deduplication error: {e}")
-            return []
+            print(f"   ⚠️ Similarity calculation failed: {e}")
+            return 0.0
+
+    def is_duplicate_ai(self, article1, article2, threshold=0.80):
+        """Check if two articles are duplicates using AI (faster threshold)"""
+        if not self.enabled:
+            return False
+
+        text1 = self.get_article_text(article1)
+        text2 = self.get_article_text(article2)
+
+        if not text1 or not text2:
+            return False
+
+        similarity = self.calculate_semantic_similarity(text1, text2)
+        return similarity >= threshold
+
+    def remove_duplicates_ai(self, articles, rule_based_deduplicator):
+        """Remove duplicates using FAST AI-powered semantic analysis"""
+        if not self.enabled:
+            print("   Fast AI deduplication not available, using rule-based only")
+            return rule_based_deduplicator(articles)
+
+        print(f"\n⚡ FAST AI Deduplication (Local, No API)...")
+        print(f"   Processing {len(articles)} articles...")
+
+        # First pass: Rule-based deduplication (faster)
+        print("   Step 1: Rule-based deduplication...")
+        unique_articles = rule_based_deduplicator(articles)
+        print(f"   After rule-based: {len(unique_articles)} articles")
+
+        # Second pass: FAST AI semantic deduplication
+        print("   Step 2: AI semantic deduplication (local)...")
+
+        # Pre-compute all embeddings in batch (MUCH faster)
+        print("   Computing embeddings in batch...")
+        texts = [self.get_article_text(art) for art in unique_articles]
+        embeddings = self.model.encode(texts, show_progress_bar=False, convert_to_tensor=False)
+
+        # Compute similarity matrix
+        similarity_matrix = cosine_similarity(embeddings)
+
+        # Find duplicates
+        ai_unique = []
+        duplicates_found = 0
+        skip_indices = set()
+
+        for i, article in enumerate(unique_articles):
+            if i in skip_indices or not article.get('title', '').strip():
+                continue
+
+            is_duplicate = False
+
+            # Check similarity with already-added articles
+            for j in range(len(ai_unique)):
+                # Find original index of this ai_unique article
+                orig_idx = unique_articles.index(ai_unique[j])
+                if similarity_matrix[i][orig_idx] >= 0.80:  # Threshold
+                    is_duplicate = True
+                    duplicates_found += 1
+                    title_preview = article.get('title', '')[:50]
+                    print(f"   ✗ AI detected duplicate: '{title_preview}...'")
+                    break
+
+            if not is_duplicate:
+                ai_unique.append(article)
+
+        print(f"✓ Fast AI removed {duplicates_found} semantic duplicates")
+        print(f"✓ Final count: {len(ai_unique)} unique articles\n")
+
+        return ai_unique
 
 
 class NewsAnalyzer:
     """Analyzes and categorizes news"""
-    
+
     @staticmethod
     def categorize_article(article):
         """Determine article category with priority scoring"""
         title = article.get('title', '').lower()
         description = article.get('description', '').lower()
         combined = title + ' ' + description
-        
+
         # Score each category
         category_scores = {}
         for category, keywords in ARTICLE_CATEGORIES.items():
             score = 0
             for keyword in keywords:
-                # Count occurrences and weight by keyword importance
                 occurrences = combined.count(keyword)
                 if occurrences > 0:
-                    # Title matches get higher weight
                     if keyword in title:
                         score += occurrences * 2
                     else:
                         score += occurrences
             category_scores[category] = score
-        
-        # Return category with highest score, or Miscellaneous if no match
+
         if category_scores and max(category_scores.values()) > 0:
             return max(category_scores, key=category_scores.get)
-        
+
         return 'Miscellaneous'
-    
+
     @staticmethod
     def get_important_dates(article):
         """Extract dates from article"""
         text = article.get('title', '') + ' ' + article.get('description', '')
-        
-        # Multiple date patterns
+
         patterns = [
             r'\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b',
             r'\b\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}\b',
             r'\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b'
         ]
-        
+
         dates = []
         for pattern in patterns:
             dates.extend(re.findall(pattern, text, re.IGNORECASE))
-        
+
         return list(set(dates))[:3] if dates else None
 
 
 class NewsGatherer:
     """Fetches latest hot and trending news from multiple sources"""
-    
-    def __init__(self, search_queries, newsapi_key=None, huggingface_api_key=None):
+
+    def __init__(self, search_queries, newsapi_key=None):
         self.search_queries = search_queries
         self.newsapi_key = newsapi_key
-        self.ai_deduplicator = AIDeduplicator(huggingface_api_key)
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
-    
+        # Initialize FAST AI deduplicator (local, free)
+        self.ai_deduplicator = FastAIDeduplicator()
+
     def fetch_from_newsapi(self, query):
         """Fetch trending news using NewsAPI"""
         if not self.newsapi_key or self.newsapi_key == 'your_newsapi_key':
             print(f"   Skipping NewsAPI (no valid API key)")
             return []
-            
+
         url = f'https://newsapi.org/v2/everything'
         params = {
             'q': query,
@@ -321,12 +352,12 @@ class NewsGatherer:
             'pageSize': 10,
             'apiKey': self.newsapi_key
         }
-        
+
         try:
             response = requests.get(url, params=params, timeout=10)
             if response.status_code == 200:
                 articles = response.json().get('articles', [])
-                
+
                 filtered_articles = []
                 now = datetime.now()
                 for article in articles:
@@ -345,327 +376,352 @@ class NewsGatherer:
                                     'pubDate': pub_date_str
                                 })
                     except Exception as e:
-                        print(f"   Error parsing article date: {e}")
                         continue
-                
+
                 return filtered_articles
         except Exception as e:
             print(f"   Error fetching from NewsAPI for '{query}': {e}")
-        
+
         return []
-    
+
+    def extract_source_from_title(self, title):
+        """
+        Extract actual news source from Google News title.
+        Google News formats titles as: "Article Title - Source Name"
+        Returns: (cleaned_title, source_name)
+        """
+        if not title:
+            return title, 'Google News'
+
+        # Common patterns in Google News titles:
+        # "Article Title - The Indian Express"
+        # "Article Title - Times of India"
+        # "Article Title | Source Name"
+
+        # Try to split by " - " (most common)
+        if ' - ' in title:
+            parts = title.rsplit(' - ', 1)  # Split from right, only once
+            if len(parts) == 2:
+                cleaned_title = parts[0].strip()
+                source = parts[1].strip()
+                # Verify source looks reasonable (not too long, not empty)
+                if source and len(source) < 50 and len(source) > 2:
+                    return cleaned_title, source
+
+        # Try to split by " | "
+        if ' | ' in title:
+            parts = title.rsplit(' | ', 1)
+            if len(parts) == 2:
+                cleaned_title = parts[0].strip()
+                source = parts[1].strip()
+                if source and len(source) < 50 and len(source) > 2:
+                    return cleaned_title, source
+
+        # If no clear separator found, return original title and Google News as source
+        return title, 'Google News'
+
     def fetch_from_google_news(self, query):
         """Fetch trending news from Google News RSS"""
         try:
             encoded_query = query.replace(' ', '+')
             url = f'https://news.google.com/rss/search?q={encoded_query}&hl=en-IN&gl=IN&ceid=IN:en'
-            
+
             print(f"   Fetching from Google News: {url[:80]}...")
             response = requests.get(url, headers=self.headers, timeout=15)
-            
+
             print(f"   Response status: {response.status_code}")
-            
+
             if response.status_code == 200:
                 soup = BeautifulSoup(response.content, 'xml')
                 items = soup.find_all('item')
                 print(f"   Found {len(items)} total items in RSS feed")
-                
+
                 items = items[:8]
-                
+
                 articles = []
                 for item in items:
                     try:
                         link = item.link.string if item.link else '#'
                         if 'url=' in link:
                             link = unquote(link.split('url=')[1].split('&')[0])
-                        
+
                         description = 'Click to read full article'
                         if item.description:
                             desc_text = item.description.string
                             soup_desc = BeautifulSoup(desc_text, 'html.parser')
                             description = soup_desc.get_text(strip=True)[:200]
-                        
-                        title = item.title.string if item.title else 'No Title'
-                        
-                        # Extract source from title (Google News format: "Title - Source")
-                        source = 'Google News'
-                        if ' - ' in title:
-                            parts = title.rsplit(' - ', 1)
-                            if len(parts) == 2:
-                                title = parts[0]
-                                source = parts[1]
-                        
+
+                        title_raw = item.title.string if item.title else 'No Title'
+
+                        # FIX 1: Extract actual source from title
+                        title_clean, source_name = self.extract_source_from_title(title_raw)
+
                         articles.append({
-                            'title': title,
+                            'title': title_clean,
                             'description': description,
                             'link': link,
-                            'source': source,
+                            'source': source_name,  # Now shows actual source!
                             'pubDate': item.pubDate.string if item.pubDate else 'Recent',
                             'url': link
                         })
-                        print(f"   ✓ Parsed: {title[:60]}")
+                        print(f"   ✓ Parsed: {title_clean[:60]} [Source: {source_name}]")
                     except Exception as e:
                         print(f"   ✗ Error parsing item: {e}")
                         continue
-                
+
                 return articles
             else:
                 print(f"   ✗ Failed to fetch: Status {response.status_code}")
         except Exception as e:
             print(f"   ✗ Error fetching from Google News for '{query}': {e}")
-        
+
         return []
-    
+
     def normalize_text(self, text):
         """Advanced text normalization for comparison"""
         if not text:
             return ""
-        
-        # Convert to lowercase
+
         text = text.lower()
-        
-        # Remove special characters but keep spaces
         text = re.sub(r'[^\w\s]', ' ', text)
-        
-        # Remove extra whitespace
         text = ' '.join(text.split())
-        
-        # Remove common filler words for better comparison
+
         filler_words = {'the', 'a', 'an', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from'}
         words = [w for w in text.split() if w not in filler_words]
-        
+
         return ' '.join(words)
-    
+
     def calculate_similarity(self, text1, text2):
-        """Calculate similarity ratio between two texts using multiple methods"""
+        """Calculate similarity ratio between two texts"""
         norm1 = self.normalize_text(text1)
         norm2 = self.normalize_text(text2)
-        
+
         if not norm1 or not norm2:
             return 0.0
-        
-        # Method 1: Exact match
+
         if norm1 == norm2:
             return 1.0
-        
-        # Method 2: Substring match for significantly different lengths
+
         if len(norm1) > 20 and len(norm2) > 20:
             if norm1 in norm2 or norm2 in norm1:
                 return 0.95
-        
-        # Method 3: Word-level Jaccard similarity
+
         words1 = set(norm1.split())
         words2 = set(norm2.split())
-        
+
         if len(words1) > 2 and len(words2) > 2:
             intersection = words1.intersection(words2)
             union = words1.union(words2)
             jaccard = len(intersection) / len(union) if union else 0
-            
-            # Method 4: Sequence matching for character-level similarity
+
             sequence_match = SequenceMatcher(None, norm1, norm2).ratio()
-            
-            # Combine both methods (weighted average)
+
             combined_score = (jaccard * 0.6) + (sequence_match * 0.4)
-            
+
             return combined_score
-        
+
         return 0.0
-    
+
     def is_duplicate(self, article1, article2, threshold=0.75):
         """Enhanced duplicate detection using multiple signals"""
-        # Compare titles
         title_similarity = self.calculate_similarity(
             article1.get('title', ''),
             article2.get('title', '')
         )
-        
-        # If titles are very similar, it's likely a duplicate
+
         if title_similarity >= threshold:
             return True
-        
-        # Additional check: if descriptions are also very similar
-        if title_similarity >= 0.6:  # Moderate title similarity
+
+        if title_similarity >= 0.6:
             desc_similarity = self.calculate_similarity(
                 article1.get('description', ''),
                 article2.get('description', '')
             )
-            
-            # Combined score
+
             combined = (title_similarity * 0.7) + (desc_similarity * 0.3)
             if combined >= threshold:
                 return True
-        
-        # URL-based deduplication (same article from different sources)
+
         url1 = article1.get('url', '') or article1.get('link', '')
         url2 = article2.get('url', '') or article2.get('link', '')
-        
+
         if url1 and url2 and url1 == url2:
             return True
-        
+
         return False
-    
-    def remove_duplicates_traditional(self, articles):
-        """Traditional duplicate removal method"""
+
+    def remove_duplicates_rule_based(self, articles):
+        """Rule-based duplicate detection (fallback method)"""
         unique_articles = []
-        
+
+        print(f"\n🔍 Removing duplicates from {len(articles)} articles...")
+
         for article in articles:
-            # Skip articles with empty titles
             if not article.get('title', '').strip():
                 continue
-            
-            # Check against all already-added unique articles
+
             is_duplicate = False
             for existing in unique_articles:
                 if self.is_duplicate(article, existing):
                     is_duplicate = True
-                    print(f"   ✗ Duplicate: '{article.get('title', '')[:60]}...'")
+                    print(f"   ✗ Duplicate found: '{article.get('title', '')[:60]}...'")
                     break
-            
+
             if not is_duplicate:
                 unique_articles.append(article)
-        
-        return unique_articles
-    
-    def remove_duplicates(self, articles):
-        """Remove duplicate articles using AI or traditional method"""
-        print(f"\n🔍 Removing duplicates from {len(articles)} articles...")
-        
-        if not self.ai_deduplicator.enabled:
-            # Fall back to traditional method
-            unique_articles = self.remove_duplicates_traditional(articles)
-            print(f"✓ Traditional: Removed {len(articles) - len(unique_articles)} duplicates")
-            print(f"✓ {len(unique_articles)} unique articles remaining\n")
-            return unique_articles
-        
-        # AI-powered deduplication
-        print("🤖 Using FREE AI-powered deduplication (HuggingFace)...")
-        
-        # Process in smaller batches for free API
-        batch_size = 15
-        all_to_remove = set()
-        
-        for i in range(0, len(articles), batch_size):
-            batch = articles[i:i + batch_size]
-            print(f"   Analyzing batch {i//batch_size + 1} ({len(batch)} articles)...")
-            
-            duplicate_indices = self.ai_deduplicator.check_duplicates_batch(batch)
-            
-            # Convert batch indices to global indices
-            global_indices = [i + idx for idx in duplicate_indices]
-            all_to_remove.update(global_indices)
-            
-            if duplicate_indices:
-                print(f"   Found {len(duplicate_indices)} duplicates in this batch")
-            
-            # Small delay to respect rate limits
-            if i + batch_size < len(articles):
-                time.sleep(1)
-        
-        # Remove duplicates
-        unique_articles = [article for idx, article in enumerate(articles) 
-                          if idx not in all_to_remove and article.get('title', '').strip()]
-        
-        print(f"✓ AI-powered: Removed {len(articles) - len(unique_articles)} duplicates")
+
+        print(f"✓ Removed {len(articles) - len(unique_articles)} duplicates")
         print(f"✓ {len(unique_articles)} unique articles remaining\n")
-        
+
         return unique_articles
-    
+
+    def remove_duplicates(self, articles):
+        """Remove duplicate articles using Fast AI + rule-based detection"""
+        return self.ai_deduplicator.remove_duplicates_ai(
+            articles,
+            self.remove_duplicates_rule_based
+        )
+
     def score_article_popularity(self, article):
         """Score article based on popularity indicators"""
         score = 0
-        
+
         title = article.get('title', '').lower()
         description = article.get('description', '').lower()
         combined_text = title + ' ' + description
-        
-        # Very high impact keywords
+
         very_high_impact = [
             'postponed', 'cancelled', 'canceled', 'delayed', 'breaking', 'urgent',
             'results released', 'results out', 'results declared',
             'admission open', 'registration open', 'exam date announced',
             'last date', 'deadline', 'extended'
         ]
-        
+
         for keyword in very_high_impact:
             if keyword in combined_text:
                 score += 5
-        
-        # High impact keywords
+
         high_impact = [
             'iit', 'jee', 'neet', 'cuet', 'upsc', 'gate', 'cat', 'clat',
             'announced', 'declaration', 'notification', 'admit card',
             'cutoff', 'merit list', 'rank list', 'counselling',
             'seat allotment', 'all india', 'national'
         ]
-        
+
         for keyword in high_impact:
             if keyword in combined_text:
                 score += 3
-        
-        # Medium impact keywords
+
         medium_impact = [
             'exam', 'test', 'entrance', 'university', 'college',
             'course', 'admission', 'placement', 'scholarship',
             'ranking', 'nirf', 'fee', 'registration'
         ]
-        
+
         for keyword in medium_impact:
             if keyword in combined_text:
                 score += 2
-        
+
         return score
-    
+
     def get_news(self):
         """Get trending/hot news from all search queries"""
         print(f"\n🔥 Fetching HOT & TRENDING news from last 24 hours...")
-        print(f"🔍 Searching {len(self.search_queries)} topics...\n")
-        
+        print(f"🔍 OPTIMIZED: {len(self.search_queries)} targeted search queries\n")
+
         all_articles = []
-        
+
         for query in self.search_queries:
             print(f"📌 Searching: '{query}'")
-            
+
             articles = self.fetch_from_newsapi(query)
-            
+
             if not articles:
                 articles = self.fetch_from_google_news(query)
-            
+
             print(f"   Found {len(articles)} articles")
-            
+
             for article in articles:
                 article['search_query'] = query
                 all_articles.append(article)
-        
-        # Enhanced duplicate removal (AI or traditional)
+
+        # Enhanced duplicate removal
         unique_articles = self.remove_duplicates(all_articles)
-        
+
         # Score and categorize
         print(f"📊 Scoring and categorizing articles...\n")
         for article in unique_articles:
             article['popularity_score'] = self.score_article_popularity(article)
             article['category'] = NewsAnalyzer.categorize_article(article)
             article['important_dates'] = NewsAnalyzer.get_important_dates(article)
-        
+
         # Sort by popularity
         unique_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
-        
-        # Take top 30
-        top_articles = unique_articles[:30]
-        
-        print(f"✓ Selected {len(top_articles)} HOT & TRENDING articles\n")
-        return top_articles
+
+        # Separate articles into top 5 and extended lists per category
+        category_articles = defaultdict(list)
+
+        for article in unique_articles:
+            category_articles[article['category']].append(article)
+
+        top_articles = []
+        extended_articles = []
+        top_per_category = 5
+        extended_per_category = 15
+
+        print(f"📋 Separating articles: Top {top_per_category} per category + Extended articles...\n")
+
+        for category_name in ARTICLE_CATEGORIES.keys():
+            if category_name in category_articles:
+                articles_in_cat = category_articles[category_name]
+                articles_in_cat.sort(key=lambda x: x['popularity_score'], reverse=True)
+
+                top_5 = articles_in_cat[:top_per_category]
+                top_articles.extend(top_5)
+
+                extended = articles_in_cat[top_per_category:top_per_category + extended_per_category]
+                extended_articles.extend(extended)
+
+                print(f"   ✓ {category_name}: {len(top_5)} top + {len(extended)} extended articles")
+
+        top_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
+        extended_articles.sort(key=lambda x: x['popularity_score'], reverse=True)
+
+        top_category_counts = defaultdict(int)
+        extended_category_counts = defaultdict(int)
+
+        for article in top_articles:
+            top_category_counts[article['category']] += 1
+
+        for article in extended_articles:
+            extended_category_counts[article['category']] += 1
+
+        print(f"\n📊 Final Article Distribution:")
+        print(f"\n📌 TOP ARTICLES (Main Section):")
+        for category_name in ARTICLE_CATEGORIES.keys():
+            count = top_category_counts.get(category_name, 0)
+            print(f"   {category_name}: {count} articles")
+
+        print(f"\n📌 EXTENDED ARTICLES (Clipped Section):")
+        for category_name in ARTICLE_CATEGORIES.keys():
+            count = extended_category_counts.get(category_name, 0)
+            print(f"   {category_name}: {count} articles")
+
+        total_articles = len(top_articles) + len(extended_articles)
+        print(f"\n✓ Total: {len(top_articles)} top + {len(extended_articles)} extended = {total_articles} articles\n")
+
+        return {'top': top_articles, 'extended': extended_articles}
 
 
 class EmailSender:
     """Handles email sending with advanced features"""
-    
+
     def __init__(self, sender_email, sender_password, smtp_server, smtp_port):
         self.sender_email = sender_email
         self.sender_password = sender_password
         self.smtp_server = smtp_server
         self.smtp_port = smtp_port
-    
+
     def organize_by_category(self, articles):
         """Organize articles by category"""
         categories = defaultdict(list)
@@ -673,10 +729,12 @@ class EmailSender:
             cat = article.get('category', 'Miscellaneous')
             categories[cat].append(article)
         return categories
-    
-    def create_category_section(self, category_name, articles):
-        """Create HTML for a category section"""
-        # Category color schemes
+
+    def create_category_section(self, category_name, articles, show_count=True):
+        """
+        Create HTML for a category section
+        FIX 3: Added show_count parameter to control count display
+        """
         category_colors = {
             'Admissions & Exams': {'bg': '#e3f2fd', 'border': '#1976d2', 'badge_bg': '#bbdefb', 'badge_color': '#0d47a1'},
             'Results & Declarations': {'bg': '#fff3e0', 'border': '#f57c00', 'badge_bg': '#ffe0b2', 'badge_color': '#e65100'},
@@ -684,30 +742,31 @@ class EmailSender:
             'Fees & Scholarships': {'bg': '#e8f5e9', 'border': '#388e3c', 'badge_bg': '#c8e6c9', 'badge_color': '#2e7d32'},
             'Policy & News': {'bg': '#fce4ec', 'border': '#c2185b', 'badge_bg': '#f8bbd0', 'badge_color': '#880e4f'},
         }
-        
+
         colors = category_colors.get(category_name, {
             'bg': '#f5f5f5',
             'border': '#757575',
             'badge_bg': '#e0e0e0',
             'badge_color': '#424242'
         })
-        
+
+        # FIX 3: Conditionally show count based on show_count parameter
+        count_display = f" ({len(articles)})" if show_count else ""
+
         html = f"""
         <div style="margin-bottom: 20px;">
             <div style="background-color: {colors['border']}; color: white; padding: 8px 14px; border-radius: 3px 3px 0 0; font-weight: 700; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px;">
-                📌 {category_name} ({len(articles)})
+                📌 {category_name}{count_display}
             </div>
         """
-        
+
         for idx, article in enumerate(articles, 1):
             title = article.get('title', 'N/A')
             link = article.get('link') or article.get('url') or '#'
             query = article.get('search_query', 'General')
             score = article.get('popularity_score', 0)
             important_dates = article.get('important_dates')
-            source = article.get('source', 'Unknown Source')
-            
-            # Importance badge
+
             if score >= 15:
                 importance = "★★★"
                 border_color = "#d32f2f"
@@ -723,66 +782,74 @@ class EmailSender:
                 border_color = "#0288d1"
                 badge_bg = "#e1f5fe"
                 badge_color = "#01579b"
-            
+
             if len(title) > 120:
                 title = title[:117] + '...'
-            
+
+            source = article.get('source', 'Unknown Source')
+            if len(source) > 30:
+                source = source[:27] + '...'
+
             date_info = ""
             if important_dates:
                 date_info = f'<div style="margin: 4px 0 0 0; color: #e74c3c; font-size: 10px; font-weight: 600;">📅 {", ".join(important_dates[:2])}</div>'
-            
+
             html += f"""
             <div style="padding: 12px 14px; background-color: #ffffff; border-bottom: 1px solid #e0e0e0; border-left: 3px solid {border_color}; display: flex; align-items: flex-start; gap: 10px;">
                 <span style="display: inline-flex; align-items: center; justify-content: center; background-color: {badge_bg}; color: {badge_color}; width: 24px; height: 24px; min-width: 24px; border-radius: 2px; font-weight: 700; font-size: 11px; flex-shrink: 0;">{idx}</span>
-                
+
                 <div style="flex: 1; min-width: 0;">
                     <div style="display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 4px;">
                         <span style="background-color: {badge_bg}; color: {badge_color}; padding: 1px 6px; border-radius: 2px; font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap;">{importance}</span>
-                        <span style="background-color: #e3f2fd; color: #1565c0; padding: 1px 6px; border-radius: 2px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.2px;">📰 {source[:30]}</span>
+                        <span style="background-color: #e3f2fd; color: #1565c0; padding: 1px 6px; border-radius: 2px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.2px; white-space: nowrap;">📰 {source}</span>
                         <span style="background-color: #f5f5f5; color: #616161; padding: 1px 6px; border-radius: 2px; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.2px;">{query[:25]}</span>
                     </div>
-                    
+
                     <h3 style="margin: 4px 0; color: #212121; font-size: 13px; line-height: 1.4; font-weight: 600;">{title}</h3>
                     {date_info}
-                    
+
                     <a href="{link}" target="_blank" style="display: inline-block; margin-top: 6px; padding: 4px 10px; background-color: {colors['border']}; color: white; text-decoration: none; border-radius: 2px; font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px;">
                         Read →
                     </a>
                 </div>
             </div>
             """
-        
+
         html += """</div>"""
         return html
-    
-    def create_email_body(self, articles, search_queries):
+
+    def create_email_body(self, articles_data):
         """Create HTML email body with categorized news and statistics"""
         current_time = datetime.now()
-        
-        # Organize by category
-        categories = self.organize_by_category(articles)
-        
-        # Count by category
-        counts = {cat: len(categories.get(cat, [])) for cat in ARTICLE_CATEGORIES.keys()}
-        counts['Miscellaneous'] = len(categories.get('Miscellaneous', []))
-        
+
+        top_articles = articles_data.get('top', [])
+        extended_articles = articles_data.get('extended', [])
+
+        top_categories = self.organize_by_category(top_articles)
+        extended_categories = self.organize_by_category(extended_articles)
+
+        # FIX 2: Calculate TOTAL counts (top + extended) for statistics
+        counts = {cat: len(top_categories.get(cat, [])) + len(extended_categories.get(cat, []))
+                  for cat in ARTICLE_CATEGORIES.keys()}
+        counts['Miscellaneous'] = len(top_categories.get('Miscellaneous', [])) + len(extended_categories.get('Miscellaneous', []))
+
         html = f"""
         <html>
             <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; line-height: 1.5; color: #333; background-color: #f5f5f5; padding: 15px; margin: 0;">
                 <div style="max-width: 750px; margin: 0 auto; background-color: white; border-radius: 6px; overflow: hidden; box-shadow: 0 1px 8px rgba(0,0,0,0.1);">
-                    
+
                     <!-- Header -->
                     <div style="background: linear-gradient(135deg, #001a4d 0%, #003d99 100%); color: white; padding: 20px; text-align: center;">
                         <h1 style="margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.3px;">📰 Daily News Digest</h1>
                         <p style="margin: 6px 0 0 0; font-size: 11px; opacity: 0.85;">{current_time.strftime('%B %d, %Y')}</p>
+                        <p style="margin: 4px 0 0 0; font-size: 10px; opacity: 0.75;">⚡ Powered by Fast AI Deduplication (Local & Free)</p>
                     </div>
-                    
+
                     <!-- Stats -->
                     <div style="background-color: #fafafa; padding: 16px 20px; border-bottom: 1px solid #e0e0e0;">
                         <div style="display: flex; gap: 10px; justify-content: space-around; flex-wrap: wrap;">
         """
-        
-        # Stats for each category
+
         category_stats = [
             ('Admissions & Exams', counts.get('Admissions & Exams', 0), '#e3f2fd', '#1565c0', '📝'),
             ('Results & Declarations', counts.get('Results & Declarations', 0), '#fff3e0', '#e65100', '📊'),
@@ -790,39 +857,75 @@ class EmailSender:
             ('Fees & Scholarships', counts.get('Fees & Scholarships', 0), '#e8f5e9', '#2e7d32', '💰'),
             ('Policy & News', counts.get('Policy & News', 0), '#fce4ec', '#c2185b', '📋'),
         ]
-        
+
         for cat_name, count, bg_color, text_color, emoji in category_stats:
             border_style = f"1px solid {text_color}88"
-            
+
             html += f"""
                             <div style="background-color: {bg_color}; padding: 10px 14px; border-radius: 6px; text-align: center; flex: 1; min-width: 110px; border: {border_style};">
                                 <p style="margin: 0; color: {text_color}; font-size: 20px; font-weight: 700;">{count}</p>
                                 <p style="margin: 3px 0 0 0; color: {text_color}; font-size: 9px; text-transform: uppercase; letter-spacing: 0.3px; font-weight: 600;">{emoji} {cat_name.split('&')[0].strip()}</p>
                             </div>
             """
-        
+
         html += """
                         </div>
                     </div>
-                    
-                    <!-- Content -->
+
+                    <!-- Content - TOP 5 ARTICLES PER CATEGORY -->
                     <div style="padding: 20px;">
+                        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; text-align: center;">
+                            <h2 style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.5px;">⭐ TOP 5 ARTICLES PER CATEGORY</h2>
+                            <p style="margin: 4px 0 0 0; font-size: 11px; opacity: 0.9;">Most important and trending news</p>
+                        </div>
         """
-        
-        # Category order
+
         category_order = list(ARTICLE_CATEGORIES.keys()) + ['Miscellaneous']
-        
+
+        # FIX 3: Pass show_count=False for top articles
         for cat in category_order:
-            if cat in categories and categories[cat]:
-                html += self.create_category_section(cat, categories[cat])
-        
+            if cat in top_categories and top_categories[cat]:
+                html += self.create_category_section(cat, top_categories[cat], show_count=False)
+
         html += """
                     </div>
-                    
+        """
+
+        if extended_articles:
+            padding_content = """
+                    <!-- Padding for Gmail clipping -->
+                    <div style="height: 1px; overflow: hidden; opacity: 0;">
+            """
+            lorem = "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. " * 200
+            padding_content += f"<p>{lorem}</p>" * 15
+            padding_content += """
+                    </div>
+            """
+            html += padding_content
+
+            html += """
+                    <!-- Extended Articles Section -->
+                    <div style="padding: 20px; border-top: 3px solid #e0e0e0;">
+                        <div style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); color: white; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; text-align: center;">
+                            <h2 style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.5px;">📰 MORE ESSENTIAL NEWS</h2>
+                            <p style="margin: 4px 0 0 0; font-size: 11px; opacity: 0.9;">Additional important articles by category</p>
+                        </div>
+            """
+
+            # FIX 3: Pass show_count=True for extended articles
+            for cat in category_order:
+                if cat in extended_categories and extended_categories[cat]:
+                    html += self.create_category_section(cat, extended_categories[cat], show_count=True)
+
+            html += """
+                    </div>
+            """
+
+        html += """
                     <!-- Footer -->
                     <div style="background-color: #fafafa; padding: 15px 20px; text-align: center; border-top: 1px solid #e0e0e0;">
                         <p style="font-size: 10px; color: #757575; margin: 0;">
-                            Daily education & college news • Curated with FREE AI-powered deduplication
+                            Daily education & college news • Curated with Fast AI (Local & Free)
                         </p>
                     </div>
                 </div>
@@ -830,47 +933,46 @@ class EmailSender:
         </html>
         """
         return html
-    
-    def send_email(self, recipient_emails, articles, search_queries):
+
+    def send_email(self, recipient_emails, articles_data):
         """Send email to recipients"""
         try:
             server = smtplib.SMTP(self.smtp_server, self.smtp_port)
             server.starttls()
             server.login(self.sender_email, self.sender_password)
-            
+
             for recipient in recipient_emails:
                 msg = MIMEMultipart('alternative')
                 msg['Subject'] = f'📰 Daily News - {datetime.now().strftime("%b %d, %Y")}'
                 msg['From'] = self.sender_email
                 msg['To'] = recipient
-                
-                html = self.create_email_body(articles, search_queries)
+
+                html = self.create_email_body(articles_data)
                 msg.attach(MIMEText(html, 'html'))
-                
+
                 server.send_message(msg)
                 print(f"✓ Email sent to {recipient}")
-            
+
             server.quit()
             print("✓ All emails sent successfully!")
             return True
-            
+
         except smtplib.SMTPAuthenticationError:
             print("✗ Authentication failed. Check email and app password.")
         except Exception as e:
             print(f"✗ Error sending email: {e}")
-        
+
         return False
 
 
 class NewsScheduler:
     """Manages scheduled tasks"""
-    
+
     def __init__(self, config):
         self.config = config
         self.gatherer = NewsGatherer(
             config['search_queries'],
-            config.get('newsapi_key'),
-            config.get('huggingface_api_key')
+            config.get('newsapi_key')
         )
         self.sender = EmailSender(
             config['sender_email'],
@@ -878,47 +980,46 @@ class NewsScheduler:
             config['smtp_server'],
             config['smtp_port']
         )
-    
+
     def send_news(self):
         """Fetch hot news and send emails"""
         print(f"\n{'='*70}")
         print(f"📬 Hot News Delivery: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         print(f"{'='*70}")
-        
-        articles = self.gatherer.get_news()
-        
-        if articles:
+
+        articles_data = self.gatherer.get_news()
+
+        if articles_data and (articles_data.get('top') or articles_data.get('extended')):
             self.sender.send_email(
                 self.config['recipient_emails'],
-                articles,
-                self.config['search_queries']
+                articles_data
             )
         else:
             print("✗ No hot/trending articles found to send.")
-    
+
     def schedule_daily(self, time_str='09:00'):
         """Schedule news delivery at specific time"""
         print(f"\n{'='*70}")
-        print(f"✓ Advanced News Scheduler Started!")
+        print(f"✓ OPTIMIZED News Scheduler Started!")
         print(f"{'='*70}")
         print(f"Time: {time_str} daily")
         print(f"Recipients: {', '.join(self.config['recipient_emails'])}")
-        print(f"Topics: {len(self.config['search_queries'])} search queries")
-        print(f"Mode: 30 HOT & TRENDING articles from last 24 hours")
-        print(f"Features: FREE AI Deduplication • Source Display • 5 Categories")
+        print(f"Topics: {len(self.config['search_queries'])} optimized queries (reduced from 80+)")
+        print(f"Mode: Fast AI Deduplication (Local, Free, No API)")
+        print(f"Features: 5 Smart Categories • Fast Processing • No API Quota Limits")
         print(f"Categories: {', '.join(ARTICLE_CATEGORIES.keys())}")
         print(f"{'='*70}")
         print("Press Ctrl+C to stop.\n")
-        
+
         schedule.every().day.at(time_str).do(self.send_news)
-        
+
         while True:
             schedule.run_pending()
             time.sleep(60)
-    
+
     def send_now(self):
         """Send news immediately"""
-        print("\n🚀 Sending FREE AI-Enhanced Daily Digest immediately for testing...")
+        print("\n🚀 Sending OPTIMIZED Daily Digest immediately for testing...")
         self.send_news()
 
 
@@ -928,15 +1029,15 @@ if __name__ == '__main__':
     if not CONFIG['sender_email'] or not CONFIG['sender_password']:
         print("❌ Error: SENDER_EMAIL and SENDER_PASSWORD must be set in .env file")
         exit(1)
-    
+
     if not CONFIG['recipient_emails'] or CONFIG['recipient_emails'] == ['']:
         print("❌ Error: RECIPIENT_EMAILS must be set in .env file")
         exit(1)
-    
+
     scheduler = NewsScheduler(CONFIG)
-    
+
     # Option 1: Send news immediately (testing)
     scheduler.send_now()
-    
+
     # Option 2: Schedule daily delivery (uncomment to use)
-    # scheduler.schedule_daily(time_str='09:00')  # Send at 9 AM daily
+    # scheduler.schedule_daily(time_str='09:00')
